@@ -186,14 +186,14 @@ function meanLab(cells) {
 /** Human-usable tags for a cluster, derived from its color and place. */
 function tagRegion(m, isFigure, H, figureTop) {
   const tags = new Set();
-  tags.add(isFigure ? "figure" : "background");
+  if (isFigure !== null) tags.add(isFigure ? "figure" : "background");
   if (m.L > 65) tags.add("light");
   if (m.L < 35) tags.add("dark");
   if (m.b < -12 || (m.a < -8 && m.b < 0)) tags.add("cool");
   if (m.a > 8 || m.b > 18) tags.add("warm");
-  if (!isFigure && m.b < -10 && m.y < H * 0.4) tags.add("sky");
-  if (!isFigure && m.a < -14) tags.add("greenery");
-  if (!isFigure && m.b < -10 && m.y > H * 0.5) tags.add("water");
+  if (isFigure === false && m.b < -10 && m.y < H * 0.4) tags.add("sky");
+  if (isFigure === false && m.a < -14) tags.add("greenery");
+  if (isFigure === false && m.b < -10 && m.y > H * 0.5) tags.add("water");
 
   // skin prior: warm midtones on the upper part of the figure
   if (
@@ -214,7 +214,7 @@ function tagRegion(m, isFigure, H, figureTop) {
 function nameRegion(tags, index) {
   for (const n of ["face", "hair", "sky", "water", "greenery"]) if (tags.has(n)) return n;
   if (tags.has("figure")) return "figure";
-  return `background-${index + 1}`;
+  return tags.has("background") ? `background-${index + 1}` : `region ${index + 1}`;
 }
 
 /**
@@ -230,20 +230,26 @@ export function buildRegions(imageData, W, H, DS, EW, EH, figCell, k, rng) {
       bg = [];
     for (const c of cells) (figCell[c.ey * EW + c.ex] ? fig : bg).push(c);
     // budget the clusters by area, at least two per layer when both exist
-    const kf = Math.max(2, Math.round((k * fig.length) / cells.length) || 2);
-    const kb = Math.max(2, k - kf);
+    const minPerLayer = k >= 4 ? 2 : 1;
+    const kf = bg.length
+      ? Math.min(
+          k - minPerLayer,
+          Math.max(minPerLayer, Math.round((k * fig.length) / cells.length)),
+        )
+      : k;
+    const kb = fig.length ? Math.max(1, k - kf) : k;
     layers = [
       { cells: fig, isFigure: true, k: kf },
       { cells: bg, isFigure: false, k: kb },
     ];
   } else {
-    layers = [{ cells, isFigure: false, k }];
+    layers = [{ cells, isFigure: null, k }];
   }
 
   const regions = [];
   for (const layer of layers) {
     if (!layer.cells.length) continue;
-    const figureTop = layer.isFigure ? Math.min(...layer.cells.map((c) => c.y)) : 0;
+    const figureTop = layer.isFigure ? layer.cells.reduce((top, c) => Math.min(top, c.y), H) : 0;
     const groups = mergeSmall(kmeansLab(layer.cells, layer.k, W, H, rng), 0.02);
     for (const g of groups) {
       const m = meanLab(g);

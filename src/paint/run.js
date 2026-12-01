@@ -1,18 +1,18 @@
 // The clock. One requestAnimationFrame loop advances the plan monotonically;
-// seek() rebuilds the canvas at any moment by replaying the plan from zero,
-// which is cheap enough because every mark is already decided.
+// forward seeks reuse completed marks, and backward seeks rebuild the masks.
 
 import { drawStroke, drawBloom } from "./brushes.js";
 
-const progress = (t, a, b) => Math.min(1, Math.max(0, (t - a) / (b - a)));
+const progress = (t, a, b) => (t < a ? 0 : t >= b ? 1 : (t - a) / (b - a));
 const easeOut = (x) => 1 - Math.pow(1 - x, 3);
 const easeInOut = (x) => (x < 0.5 ? 2 * x * x : 1 - Math.pow(-2 * x + 2, 2) / 2);
 
 export function createRunner(ctx, plan, compositor, emit) {
   const { groups, captions, dry, total } = plan;
-  let done = groups.map(() => 0);
+  const done = groups.map(() => 0);
   let rafId = null;
-  let start = null;
+  let start = 0;
+  let hasColor = false;
   let tNow = 0;
   let finished = false;
   let captionIdx = -1;
@@ -24,6 +24,7 @@ export function createRunner(ctx, plan, compositor, emit) {
 
   /** Draw every mark due by t. Monotonic; seek() resets counters first. */
   function advanceTo(t) {
+    const partials = [];
     for (let gi = 0; gi < groups.length; gi++) {
       const g = groups[gi];
       const dst = targetCtx(g);
@@ -31,37 +32,53 @@ export function createRunner(ctx, plan, compositor, emit) {
         const p = easeInOut(progress(t, g.t0, g.t1));
         const target = Math.floor(p * g.strokes.length);
         while (done[gi] < target) drawStroke(dst, g.strokes[done[gi]++], 1);
-        if (done[gi] < g.strokes.length && p > 0)
-          drawStroke(dst, g.strokes[done[gi]], p * g.strokes.length - target);
+        const fraction = p * g.strokes.length - target;
+        if (fraction > 0) partials.push([g.strokes[target], fraction]);
       } else {
         const p = easeOut(progress(t, g.t0, g.t1));
         const target = Math.floor(p * g.stamps.length);
+        if (target > 0) hasColor = true;
         while (done[gi] < target) drawBloom(dst, g.stamps[done[gi]++]);
       }
     }
+    return partials;
   }
 
   function emitCaptions(t) {
     let idx = -1;
     for (let i = 0; i < captions.length; i++) if (t >= captions[i].t) idx = i;
-    if (idx !== captionIdx && idx >= 0) {
-      captionIdx = idx;
-      emit("caption", captions[idx].text, captions[idx].phase);
+    if (idx === captionIdx) return;
+    captionIdx = idx;
+    const caption = captions[idx];
+    emit("caption", caption?.text ?? "", caption?.phase ?? null);
+  }
+
+  function render(t) {
+    if (t < tNow) {
+      compositor.reset();
+      done.fill(0);
+      hasColor = false;
     }
+    tNow = t;
+    const partials = advanceTo(t);
+    compositor.compose(ctx, progress(t, dry[0], dry[1]), partials, hasColor);
+    emitCaptions(t);
+    emit("progress", t, total);
   }
 
   function frame(ts) {
-    if (start == null) start = ts;
-    const t = (ts - start) / 1000;
-    tNow = t;
-    advanceTo(t);
-    const pd = progress(t, dry[0], dry[1]);
-    compositor.dryStep(pd);
-    compositor.compose(ctx, pd);
-    emitCaptions(t);
-    emit("progress", Math.min(t, total), total);
-    if (t < total + 0.2) rafId = requestAnimationFrame(frame);
-    else finish();
+    const t = Math.max(tNow, (ts - start) / 1000);
+    if (t >= total) {
+      finish();
+      return;
+    }
+    rafId = requestAnimationFrame(frame);
+    render(t);
+  }
+
+  function startClock(t) {
+    start = performance.now() - t * 1000;
+    rafId = requestAnimationFrame(frame);
   }
 
   function stopRaf() {
@@ -73,9 +90,9 @@ export function createRunner(ctx, plan, compositor, emit) {
     if (finished) return;
     finished = true;
     stopRaf();
-    compositor.fillAll();
-    compositor.compose(ctx, 1);
     tNow = total;
+    compositor.compose(ctx, 1, [], true);
+    emitCaptions(total);
     emit("progress", total, total);
     emit("finish");
   }
@@ -90,39 +107,24 @@ export function createRunner(ctx, plan, compositor, emit) {
     get total() {
       return total;
     },
-    play(fromT = 0) {
+    play() {
+      stopRaf();
       finished = false;
-      stopRaf();
-      compositor.reset();
-      done = groups.map(() => 0);
-      captionIdx = -1;
-      if (fromT > 0) {
-        advanceTo(fromT);
-        compositor.dryStep(Math.min(1, progress(fromT, dry[0], dry[1]) * 1.4));
-      }
-      start = performance.now() - fromT * 1000;
-      rafId = requestAnimationFrame(frame);
+      startClock(0);
+      render(0);
     },
-    pause() {
-      stopRaf();
-    },
+    pause: stopRaf,
     resume() {
-      if (finished) return;
-      this.play(tNow);
+      if (!finished && rafId == null) startClock(tNow);
     },
-    /** Rebuild the canvas at an arbitrary moment without running the clock. */
     seek(t) {
-      t = Math.max(0, Math.min(total, t));
       stopRaf();
+      if (t >= total) {
+        finish();
+        return;
+      }
       finished = false;
-      compositor.reset();
-      done = groups.map(() => 0);
-      advanceTo(t);
-      const pd = progress(t, dry[0], dry[1]);
-      compositor.dryStep(Math.min(1, pd * 1.4));
-      compositor.compose(ctx, pd);
-      tNow = t;
-      if (t >= total) finish();
+      render(Math.max(0, t));
     },
     finish,
     dispose: stopRaf,

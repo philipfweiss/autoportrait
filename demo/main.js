@@ -1,7 +1,7 @@
 import "@fontsource-variable/eb-garamond";
 import "@fontsource-variable/inter";
 import { paint } from "../src/index.js";
-import { GIFEncoder, quantize, applyPalette } from "gifenc";
+import { exportGif, exportVideo, exportHtml, videoType } from "./exports.js";
 
 const $ = (id) => document.getElementById(id);
 const canvas = $("canvas");
@@ -44,7 +44,7 @@ function currentOptions() {
     brushes: { big: Number($("big").value), small: Number($("small").value) },
     acts: { sketch: Number($("sketch").value), wash: Number($("wash").value) },
     paper: state.paper,
-    respectReducedMotion: false,
+    respectReducedMotion: true,
     onCaption: (text) => ($("caption").textContent = text),
     onProgress: (t, total) => {
       if (!state.scrubbing) $("scrub").value = total ? Math.round((t / total) * 1000) : 0;
@@ -56,6 +56,12 @@ function currentOptions() {
       state.schedule = schedule.filter((g) => g.kind === "wash" && g.region);
       renderLegend(regions);
       renderActsBar(schedule, total);
+      canvas.parentElement.style.setProperty("--painting-aspect", canvas.width / canvas.height);
+      syncControls();
+    },
+    onFinish: () => {
+      if (!state.scrubbing) state.paused = true;
+      syncControls();
     },
   };
 }
@@ -107,11 +113,13 @@ function renderActsBar(schedule, total) {
 function renderPins() {
   const pins = $("pins");
   pins.innerHTML = "";
+  $("clearFocus").hidden = !state.focus.length;
   state.focus.forEach((f, i) => {
     const pin = document.createElement("button");
     pin.className = "pin";
     pin.type = "button";
-    pin.title = "remove this focus point";
+    pin.title = `Remove focus point ${i + 1}`;
+    pin.setAttribute("aria-label", pin.title);
     pin.style.left = `${f.x * 100}%`;
     pin.style.top = `${f.y * 100}%`;
     pin.textContent = String(i + 1);
@@ -119,18 +127,54 @@ function renderPins() {
       e.stopPropagation();
       state.focus.splice(i, 1);
       renderPins();
+      (pins.children[Math.min(i, pins.children.length - 1)] || $("focusMode")).focus();
       start();
     });
     pins.appendChild(pin);
   });
 }
 
-canvas.addEventListener("click", (e) => {
-  if (!$("focusMode").checked) return;
-  const r = canvas.getBoundingClientRect();
-  state.focus.push({ x: (e.clientX - r.left) / r.width, y: (e.clientY - r.top) / r.height });
+let cursor = { x: 0.5, y: 0.5 };
+function addPoint(x, y) {
+  state.focus.push({ x, y });
   renderPins();
   start();
+}
+
+$("focusMode").addEventListener("change", () => {
+  const enabled = $("focusMode").checked;
+  $("focusHelp").hidden = !enabled;
+  if (enabled) {
+    canvas.tabIndex = 0;
+    canvas.setAttribute("aria-describedby", "focusHelp");
+    canvas.focus();
+  } else {
+    canvas.removeAttribute("tabindex");
+    canvas.removeAttribute("aria-describedby");
+  }
+});
+
+canvas.addEventListener("keydown", (e) => {
+  if (!$("focusMode").checked || e.altKey || e.metaKey || e.ctrlKey) return;
+  const offsets = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
+  if (offsets[e.key]) {
+    const [dx, dy] = offsets[e.key];
+    const clamp = (value) => Math.max(0, Math.min(1, value));
+    cursor = { x: clamp(cursor.x + dx * 0.05), y: clamp(cursor.y + dy * 0.05) };
+    $("focusCursor").style.left = `${cursor.x * 100}%`;
+    $("focusCursor").style.top = `${cursor.y * 100}%`;
+  } else if (e.key === "Enter" || e.key === " ") {
+    if (!e.repeat && state.total) addPoint(cursor.x, cursor.y);
+  } else {
+    return;
+  }
+  e.preventDefault();
+});
+
+canvas.addEventListener("click", (e) => {
+  if (!$("focusMode").checked || !state.total) return;
+  const r = canvas.getBoundingClientRect();
+  addPoint((e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height);
 });
 
 $("clearFocus").addEventListener("click", (e) => {
@@ -142,18 +186,51 @@ $("clearFocus").addEventListener("click", (e) => {
 
 /* ---------- run ---------- */
 
+function syncControls() {
+  const ready = state.total > 0;
+  const finished = state.painting?.finished && ready;
+  const action = finished ? "Replay" : state.paused ? "Resume" : "Pause";
+  $("pause").textContent = action === "Pause" ? "❚❚" : "▶";
+  $("pause").setAttribute("aria-label", action + " painting");
+  $("pause").title = action + " painting (space)";
+  $("pause").disabled = $("scrub").disabled = $("paint").disabled = !ready;
+  $("finish").disabled = !ready || finished;
+  updateExportControls(ready);
+}
+
 function start() {
   state.painting?.dispose();
+  $("portraitist").textContent = state.mask
+    ? "portraitist (subject first)"
+    : "portraitist (center first)";
+  $("landscapist").textContent = state.mask
+    ? "landscapist (world first)"
+    : "landscapist (edges first)";
+  state.painting = null;
+  state.total = 0;
+  state.schedule = [];
+  state.scrubbing = false;
   state.paused = false;
-  $("pause").textContent = "❚❚";
-  state.painting = paint(canvas, currentOptions());
-  state.painting.ready.catch(() => {
-    $("caption").textContent = "that file could not be read as an image";
+  renderLegend([]);
+  $("acts").style.background = "";
+  $("scrub").value = 0;
+  $("time").textContent = "";
+  $("caption").textContent = "Preparing painting…";
+  canvas.getContext("2d").clearRect(0, 0, canvas.width, canvas.height);
+  syncControls();
+  const painting = paint(canvas, currentOptions());
+  state.painting = painting;
+  painting.ready.catch(() => {
+    if (state.painting !== painting) return;
+    state.total = 0;
+    state.painting = null;
+    $("caption").textContent = "Couldn’t prepare this painting. Choose another picture.";
+    syncControls();
   });
 }
 
 for (const [id, out, fmt] of [
-  ["tempo", "tempoOut", (v) => `${Number(v).toFixed(1)}×`],
+  ["tempo", "tempoOut", (v) => `${Number(v)}×`],
   ["k", "kOut", (v) => v],
   ["big", "bigOut", (v) => v],
   ["small", "smallOut", (v) => v],
@@ -164,7 +241,11 @@ for (const [id, out, fmt] of [
   $(id).addEventListener("change", start);
 }
 $("preset").addEventListener("change", start);
-$("seed").addEventListener("change", start);
+$("seed").addEventListener("change", () => {
+  const input = $("seed");
+  input.value = String(Math.min(0xffffffff, Math.max(0, Math.trunc(input.valueAsNumber) || 0)));
+  start();
+});
 for (const btn of document.querySelectorAll("#papers button")) {
   btn.style.background = btn.dataset.paper;
   btn.addEventListener("click", () => {
@@ -174,12 +255,22 @@ for (const btn of document.querySelectorAll("#papers button")) {
   });
 }
 function markPaper() {
-  for (const b of document.querySelectorAll("#papers button"))
-    b.classList.toggle("active", b.dataset.paper === state.paper);
+  for (const b of document.querySelectorAll("#papers button")) {
+    const selected = b.dataset.paper === state.paper;
+    b.classList.toggle("active", selected);
+    b.setAttribute("aria-pressed", String(selected));
+  }
 }
 markPaper();
 $("dice").addEventListener("click", rollSeed);
-$("paint").addEventListener("click", start);
+function replay() {
+  if (!state.total) return;
+  state.paused = false;
+  state.painting.play();
+  syncControls();
+}
+
+$("paint").addEventListener("click", replay);
 $("finish").addEventListener("click", () => state.painting?.finish());
 
 function rollSeed() {
@@ -189,8 +280,23 @@ function rollSeed() {
 
 /* ---------- picture sources ---------- */
 
+let selection = 0;
+function release(url) {
+  if (url?.startsWith("blob:")) URL.revokeObjectURL(url);
+}
+
+function uploadMessage(message = "") {
+  $("uploadStatus").textContent = message;
+  $("uploadStatus").hidden = !message;
+}
+
 for (const btn of document.querySelectorAll("[data-sample]")) {
   btn.addEventListener("click", () => {
+    selection++;
+    $("maskFile").disabled = false;
+    uploadMessage();
+    release(state.image);
+    release(state.mask);
     state.sample = btn.dataset.sample;
     Object.assign(state, SAMPLES[state.sample]);
     state.focus = [];
@@ -201,223 +307,159 @@ for (const btn of document.querySelectorAll("[data-sample]")) {
 }
 
 function markSample(active) {
-  for (const b of document.querySelectorAll("[data-sample]"))
-    b.classList.toggle("active", b === active);
+  for (const b of document.querySelectorAll("[data-sample]")) {
+    const selected = b === active;
+    b.classList.toggle("active", selected);
+    b.setAttribute("aria-pressed", String(selected));
+  }
 }
 
-// A file input never fires change for the same file twice unless its value is
-// cleared, so clear it after every read. Old object URLs are revoked.
-function takeFile(input, assign) {
-  const f = input.files[0];
+async function takeFile(input, key) {
+  const file = input.files[0];
   input.value = "";
-  if (!f) return;
-  assign(URL.createObjectURL(f));
-  state.sample = null;
-  markSample(null);
-  state.focus = [];
-  renderPins();
-  start();
+  if (!file) return;
+  const request = ++selection;
+  let url = URL.createObjectURL(file);
+  uploadMessage();
+  $("maskFile").disabled = key === "image";
+  try {
+    const image = new Image();
+    image.src = url;
+    await image.decode();
+    if (request !== selection) return;
+    release(state[key]);
+    if (key === "image") {
+      release(state.mask);
+      state.mask = null;
+      state.sample = null;
+      state.focus = [];
+      markSample(null);
+      renderPins();
+    }
+    state[key] = url;
+    url = null;
+    start();
+  } catch {
+    if (request === selection) uploadMessage(`Couldn’t read ${file.name}. Choose another image.`);
+  } finally {
+    release(url);
+    if (request === selection) $("maskFile").disabled = false;
+  }
 }
 
-$("imageFile").addEventListener("change", (e) =>
-  takeFile(e.target, (url) => {
-    if (state.image?.startsWith("blob:")) URL.revokeObjectURL(state.image);
-    state.image = url;
-    state.mask = null; // a new picture invalidates the old mask
-  }),
-);
-
-$("maskFile").addEventListener("change", (e) =>
-  takeFile(e.target, (url) => {
-    if (state.mask?.startsWith("blob:")) URL.revokeObjectURL(state.mask);
-    state.mask = url;
-  }),
-);
+$("imageFile").addEventListener("change", (e) => takeFile(e.target, "image"));
+$("maskFile").addEventListener("change", (e) => takeFile(e.target, "mask"));
 
 /* ---------- timeline: pause and scrub ---------- */
 
 function togglePause() {
-  if (!state.painting) return;
+  if (!state.total) return;
+  if (state.painting.finished) return replay();
   state.paused = !state.paused;
   if (state.paused) state.painting.pause();
   else state.painting.resume();
-  $("pause").textContent = state.paused ? "▶" : "❚❚";
+  syncControls();
 }
 
 $("pause").addEventListener("click", togglePause);
 
-$("scrub").addEventListener("pointerdown", () => {
+const scrub = $("scrub");
+scrub.addEventListener("pointerdown", (e) => {
+  if (!state.total || !e.isPrimary) return;
   state.scrubbing = true;
-  state.painting?.pause();
+  scrub.setPointerCapture(e.pointerId);
+  state.painting.pause();
 });
-$("scrub").addEventListener("input", () => {
-  if (!state.painting || !state.total) return;
-  state.painting.seek((Number($("scrub").value) / 1000) * state.total);
-});
-$("scrub").addEventListener("pointerup", () => {
+
+function seek(time) {
+  if (!state.total) return;
+  state.painting.seek(time);
+  if (!state.paused && !state.scrubbing && !state.painting.finished) state.painting.resume();
+  syncControls();
+}
+
+scrub.addEventListener("input", () => seek((Number(scrub.value) / 1000) * state.total));
+scrub.addEventListener("lostpointercapture", () => {
+  if (!state.scrubbing) return;
   state.scrubbing = false;
-  if (!state.paused) state.painting?.resume();
+  if (state.painting?.finished) state.paused = true;
+  if (state.total && !state.paused) state.painting.resume();
+  syncControls();
 });
 
 /* ---------- keyboard ---------- */
 
 document.addEventListener("keydown", (e) => {
-  const tag = document.activeElement?.tagName;
-  if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") return;
+  if (e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey || e.repeat) return;
+  if (e.target.closest("input, select, textarea, [contenteditable=true]")) return;
   if (e.key === " ") {
+    if (e.target.closest("button, a, label")) return;
     e.preventDefault();
     togglePause();
   } else if (e.key === "r") {
-    start();
+    replay();
   } else if (e.key === "s") {
     rollSeed();
   } else if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
-    if (!state.painting || !state.total) return;
+    if (!state.total) return;
     e.preventDefault();
     const dt = state.total * 0.02 * (e.key === "ArrowRight" ? 1 : -1);
-    state.painting.pause();
-    state.painting.seek(Math.max(0, Math.min(state.total, state.painting.time + dt)));
-    if (!state.paused) state.painting.resume();
+    seek(state.painting.time + dt);
   }
 });
 
 /* ---------- exports ---------- */
 
-function download(blob, name) {
-  const a = document.createElement("a");
-  a.href = URL.createObjectURL(blob);
-  a.download = name;
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+let exporting = false;
+const recordingType = videoType();
+
+function updateExportControls(ready) {
+  for (const id of ["gif", "video", "html"]) {
+    $(id).disabled = !ready || exporting || (id === "video" && !recordingType);
+  }
+  if (!recordingType && $("exportStatus").hidden) exportStatus("");
 }
 
-async function busy(btn, label, fn) {
-  const was = btn.textContent;
-  btn.disabled = true;
-  btn.textContent = label;
+function exportStatus(message) {
+  const text = message || (recordingType ? "" : "Video recording is unavailable in this browser.");
+  $("exportStatus").textContent = text;
+  $("exportStatus").hidden = !text;
+}
+
+async function exportPainting(button, label, render) {
+  const contents = [...button.childNodes];
+  exporting = true;
+  updateExportControls(Boolean(state.total));
+  button.textContent = label;
+  exportStatus("");
   try {
-    await fn();
+    // Capture the controls and focus points before fetching either image.
+    const options = structuredClone(
+      Object.fromEntries(Object.entries(currentOptions()).filter(([key]) => !key.startsWith("on"))),
+    );
+    delete options.respectReducedMotion;
+    const { blob, extension } = await render(options);
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = `autoportrait-${options.seed}.${extension}`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+  } catch (error) {
+    exportStatus(`Could not export this painting. ${error.message}`);
   } finally {
-    btn.disabled = false;
-    btn.textContent = was;
+    button.replaceChildren(...contents);
+    exporting = false;
+    updateExportControls(Boolean(state.total));
   }
 }
 
-$("gif").addEventListener("click", () =>
-  busy($("gif"), "rendering…", async () => {
-    const p = state.painting;
-    if (!p || !state.total) return;
-    const wasTime = p.time;
-    p.pause();
-    const frames = 72;
-    const scale = 480 / Math.max(canvas.width, canvas.height);
-    const w = Math.round(canvas.width * scale);
-    const h = Math.round(canvas.height * scale);
-    const small = document.createElement("canvas");
-    small.width = w;
-    small.height = h;
-    const sctx = small.getContext("2d");
-
-    // shared palette from keyframes, same trick as the README hero
-    const samples = [];
-    for (const f of [0.15, 0.5, 1]) {
-      p.seek(f * state.total);
-      sctx.drawImage(canvas, 0, 0, w, h);
-      samples.push(sctx.getImageData(0, 0, w, h).data);
-    }
-    const merged = new Uint8Array(samples.reduce((s, a) => s + a.length, 0));
-    let off = 0;
-    for (const s of samples) {
-      merged.set(s, off);
-      off += s.length;
-    }
-    const palette = quantize(merged, 256);
-
-    const gif = GIFEncoder();
-    for (let i = 0; i <= frames; i++) {
-      p.seek((i / frames) * state.total);
-      sctx.drawImage(canvas, 0, 0, w, h);
-      const { data } = sctx.getImageData(0, 0, w, h);
-      gif.writeFrame(applyPalette(data, palette), w, h, {
-        ...(i === 0 ? { palette } : {}),
-        delay: i === frames ? 1800 : 90,
-      });
-      await new Promise((r) => setTimeout(r));
-    }
-    gif.finish();
-    download(new Blob([gif.bytes()], { type: "image/gif" }), `autoportrait-${$("seed").value}.gif`);
-    p.seek(wasTime);
-    if (!state.paused) p.resume();
-  }),
-);
-
-$("video").addEventListener("click", () =>
-  busy($("video"), "recording…", async () => {
-    const p = state.painting;
-    if (!p || !state.total) return;
-    const stream = canvas.captureStream(30);
-    const mime = MediaRecorder.isTypeSupported("video/webm;codecs=vp9")
-      ? "video/webm;codecs=vp9"
-      : "video/webm";
-    const rec = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 8_000_000 });
-    const chunks = [];
-    rec.ondataavailable = (e) => e.data.size && chunks.push(e.data);
-    const done = new Promise((r) => (rec.onstop = r));
-    rec.start(250);
-    await new Promise((resolve) => {
-      const opts = currentOptions();
-      state.painting.dispose();
-      state.painting = paint(canvas, {
-        ...opts,
-        onFinish: () => setTimeout(resolve, 400),
-      });
-    });
-    rec.stop();
-    await done;
-    download(new Blob(chunks, { type: "video/webm" }), `autoportrait-${$("seed").value}.webm`);
-  }),
-);
-
-$("html").addEventListener("click", () =>
-  busy($("html"), "packing…", async () => {
-    const toDataUri = async (src) => {
-      if (!src) return null;
-      const blob = await (await fetch(src)).blob();
-      return await new Promise((r) => {
-        const fr = new FileReader();
-        fr.onload = () => r(fr.result);
-        fr.readAsDataURL(blob);
-      });
-    };
-    const opts = {
-      image: await toDataUri(state.image),
-      mask: await toDataUri(state.mask),
-      seed: Number($("seed").value) >>> 0,
-      preset: $("preset").value,
-      focus: state.focus.length ? state.focus : undefined,
-      tempo: Number($("tempo").value),
-      regions: { k: Number($("k").value) },
-      brushes: { big: Number($("big").value), small: Number($("small").value) },
-      acts: { sketch: Number($("sketch").value), wash: Number($("wash").value) },
-      paper: state.paper,
-    };
-    const html = `<!doctype html>
-<html lang="en">
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>autoportrait</title>
-<body style="margin:0;display:grid;place-items:center;min-height:100vh;background:${opts.paper}">
-<canvas id="autoportrait" style="max-width:min(92vw,640px);height:auto"></canvas>
-<script type="module">
-import { paint } from "https://cdn.jsdelivr.net/npm/autoportrait@0.1/src/index.js";
-paint(document.getElementById("autoportrait"), ${JSON.stringify(opts, null, 2)});
-</script>
-</body>
-</html>
-`;
-    download(new Blob([html], { type: "text/html" }), `autoportrait-${$("seed").value}.html`);
-  }),
-);
+for (const [id, label, render] of [
+  ["gif", "Rendering GIF", exportGif],
+  ["video", "Recording video", (options) => exportVideo(options, recordingType)],
+  ["html", "Saving HTML", exportHtml],
+]) {
+  $(id).addEventListener("click", () => exportPainting($(id), label, render));
+}
 
 /* ---------- boot ---------- */
 

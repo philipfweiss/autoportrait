@@ -4,6 +4,8 @@
 // through its masks, feathered at the figure's silhouette so washes bleed a
 // few soft pixels across the line the way wet paint does.
 
+import { drawStroke } from "./brushes.js";
+
 export function createCompositor(env) {
   const { W, H, paper, colorL, sketchL, clips, makeLayer } = env;
 
@@ -25,43 +27,29 @@ export function createCompositor(env) {
     cCB.clearRect(0, 0, W, H);
   }
 
-  function fillAll() {
-    for (const c of [cCF, cCB]) {
-      c.fillStyle = "#fff";
-      c.fillRect(0, 0, W, H);
+  function compose(ctx, pd, partials, hasColor) {
+    if (pd === 1) {
+      ctx.drawImage(colorL, 0, 0);
+      return;
     }
-    cS.fillStyle = "#fff";
-    cS.fillRect(0, 0, W, H);
-  }
-
-  /** The per-frame drying pass: cumulative, the way wet paper actually dries. */
-  function dryStep(pd) {
-    if (pd <= 0) return;
-    for (const c of [cCF, cCB]) {
-      c.save();
-      c.globalAlpha = pd * 0.5;
-      c.fillStyle = "#fff";
-      c.fillRect(0, 0, W, H);
-      c.restore();
-    }
-  }
-
-  function compose(ctx, pd) {
     ctx.fillStyle = paper;
     ctx.fillRect(0, 0, W, H);
 
     // graphite, fading a little as the washes dry over it
     const sc = compS.getContext("2d");
     sc.clearRect(0, 0, W, H);
-    sc.drawImage(sketchL, 0, 0);
-    sc.globalCompositeOperation = "destination-in";
     sc.drawImage(maskS, 0, 0);
+    for (const [stroke, fraction] of partials) drawStroke(sc, stroke, fraction);
+    sc.globalCompositeOperation = "source-in";
+    sc.drawImage(sketchL, 0, 0);
     sc.globalCompositeOperation = "source-over";
     ctx.globalCompositeOperation = "multiply";
     ctx.globalAlpha = 1 - pd * 0.35;
     ctx.drawImage(compS, 0, 0);
     ctx.globalAlpha = 1;
     ctx.globalCompositeOperation = "source-over";
+
+    if (!hasColor && pd === 0) return;
 
     // color through the reveal masks, clipped to each side of the silhouette
     const a = scrA.getContext("2d");
@@ -82,6 +70,14 @@ export function createCompositor(env) {
       a.drawImage(maskCB, 0, 0);
     }
 
+    // Apply drying to this frame only so scrubbing and playback reveal the
+    // same color at a given time, regardless of the display's refresh rate.
+    if (pd > 0) {
+      a.globalAlpha = pd;
+      a.fillStyle = "#fff";
+      a.fillRect(0, 0, W, H);
+      a.globalAlpha = 1;
+    }
     const cc = compC.getContext("2d");
     cc.clearRect(0, 0, W, H);
     cc.drawImage(colorL, 0, 0);
@@ -91,5 +87,5 @@ export function createCompositor(env) {
     ctx.drawImage(compC, 0, 0);
   }
 
-  return { cS, cCF, cCB, reset, fillAll, dryStep, compose };
+  return { cS, cCF, cCB, reset, compose };
 }

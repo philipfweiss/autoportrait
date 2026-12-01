@@ -43,6 +43,9 @@ const DEFAULTS = {
 };
 
 function loadImage(src) {
+  if (src instanceof HTMLImageElement && !src.naturalWidth) {
+    return src.decode().then(() => src);
+  }
   if (typeof src !== "string") return Promise.resolve(src);
   return new Promise((resolve, reject) => {
     const img = new Image();
@@ -66,11 +69,12 @@ export function paint(canvas, options = {}) {
   const rng = makeRng(seed);
 
   let runner = null;
-  let paletteFn = () => [];
+  let palette = [];
+  let disposed = false;
   const pending = [];
   const emit = (event, ...args) => {
     const cb = opts["on" + event[0].toUpperCase() + event.slice(1)];
-    if (cb) cb(...args);
+    if (!disposed && cb) cb(...args);
   };
 
   const ready = (async () => {
@@ -79,12 +83,14 @@ export function paint(canvas, options = {}) {
       opts.mask ? loadImage(opts.mask) : Promise.resolve(null),
     ]);
 
+    if (disposed) return painting;
+
     // internal size: the image's shape, capped at opts.resolution on the long edge
     const iw = img.naturalWidth || img.width;
     const ih = img.naturalHeight || img.height;
     const s = Math.min(1, opts.resolution / Math.max(iw, ih));
-    const W = Math.round(iw * s);
-    const H = Math.round(ih * s);
+    const W = Math.max(1, Math.round(iw * s));
+    const H = Math.max(1, Math.round(ih * s));
     canvas.width = W;
     canvas.height = H;
 
@@ -96,8 +102,11 @@ export function paint(canvas, options = {}) {
     };
 
     const colorL = makeLayer();
-    colorL.getContext("2d").drawImage(img, 0, 0, W, H);
-    const imageData = colorL.getContext("2d").getImageData(0, 0, W, H);
+    const colorCtx = colorL.getContext("2d");
+    colorCtx.fillStyle = opts.paper;
+    colorCtx.fillRect(0, 0, W, H);
+    colorCtx.drawImage(img, 0, 0, W, H);
+    const imageData = colorCtx.getImageData(0, 0, W, H);
 
     const gray = grayOf(imageData);
     const sketchL = buildSketchLayer(gray, W, H, makeLayer);
@@ -134,27 +143,7 @@ export function paint(canvas, options = {}) {
     });
     runner = createRunner(canvas.getContext("2d"), plan, compositor, emit);
 
-    paletteFn = () => {
-      const c = colorL.getContext("2d");
-      return regions.map((r) => {
-        const d = c.getImageData(
-          Math.min(W - 4, r.mean.x | 0),
-          Math.min(H - 4, r.mean.y | 0),
-          4,
-          4,
-        ).data;
-        let rr = 0,
-          g = 0,
-          b = 0;
-        for (let i = 0; i < d.length; i += 4) {
-          rr += d[i];
-          g += d[i + 1];
-          b += d[i + 2];
-        }
-        const n = d.length / 4;
-        return { region: r.name, rgb: [Math.round(rr / n), Math.round(g / n), Math.round(b / n)] };
-      });
-    };
+    palette = regions.map((r) => ({ region: r.name, rgb: r.color }));
 
     const reduced =
       opts.respectReducedMotion &&
@@ -178,15 +167,19 @@ export function paint(canvas, options = {}) {
         t1: g.t1,
       })),
     });
-    if (opts.autostart) {
+    if (!disposed && opts.autostart) {
       if (reduced) runner.seek(plan.total);
-      else runner.play(0);
+      else runner.play();
     }
     for (const fn of pending.splice(0)) fn();
     return painting;
   })();
 
-  const whenReady = (fn) => (runner ? fn() : pending.push(fn));
+  const whenReady = (fn) => {
+    if (disposed) return;
+    if (runner) fn();
+    else pending.push(fn);
+  };
 
   const painting = {
     seed,
@@ -200,14 +193,18 @@ export function paint(canvas, options = {}) {
     get total() {
       return runner ? runner.total : 0;
     },
-    play: () => whenReady(() => runner.play(0)),
-    repaint: () => whenReady(() => runner.play(0)),
+    play: () => whenReady(() => runner.play()),
+    repaint: () => whenReady(() => runner.play()),
     pause: () => whenReady(() => runner.pause()),
     resume: () => whenReady(() => runner.resume()),
     seek: (t) => whenReady(() => runner.seek(t)),
     finish: () => whenReady(() => runner.finish()),
-    palette: () => paletteFn(),
-    dispose: () => runner && runner.dispose(),
+    palette: () => palette.map(({ region, rgb }) => ({ region, rgb: [...rgb] })),
+    dispose() {
+      disposed = true;
+      pending.length = 0;
+      runner?.dispose();
+    },
   };
   return painting;
 }

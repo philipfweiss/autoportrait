@@ -59,8 +59,8 @@ speed of the default configuration, about 48 seconds.
 [philipweiss.net/autoportrait](https://philipweiss.net/autoportrait/) hosts the
 playground. Pick a sample painting or upload your own picture, steer the
 choreography with presets and focus points, scrub the timeline (the colored
-track marks the acts), and export the result as a GIF, a WebM video, or a
-self-contained HTML page that repaints it. Everything runs in the browser;
+track marks the acts), and export the result as a GIF, a video (WebM or MP4, depending on the browser), or an
+HTML page that replays the painting offline. Everything runs in the browser;
 uploads never leave your machine.
 
 ## Installation
