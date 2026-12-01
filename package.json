@@ -27,7 +27,7 @@
     "dev": "vite demo",
     "build": "vite build demo",
     "preview": "vite preview demo",
-    "test": "node test/smoke.mjs",
+    "test": "node test/smoke.mjs && node test/playground.mjs && node test/exports.mjs",
     "figures": "node tools/figures.mjs",
     "hero": "node tools/hero.mjs",
     "format": "prettier --write \"**/*.{js,mjs,css,html,md,json,yml}\"",

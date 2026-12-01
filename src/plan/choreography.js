@@ -15,7 +15,7 @@ import { resolvePreset } from "./presets.js";
 const clampN = (v, a, b) => Math.max(a, Math.min(b, Math.round(v)));
 
 /** Order regions by an ordering vocabulary, focus points, or lightness. */
-function orderRegions(regions, preset, opts) {
+function orderRegions(regions, preset, opts, W, H) {
   const remaining = new Set(regions);
   const out = [];
 
@@ -47,6 +47,11 @@ function orderRegions(regions, preset, opts) {
         remaining.delete(r);
         out.push(r);
       });
+  } else if (regions.every((r) => r.isFigure === null)) {
+    // Without a subject mask use position as a cue for the two brush orders.
+    const distance = (r) => Math.hypot(r.mean.x / W - 0.5, r.mean.y / H - 0.5);
+    const sign = preset.sketchOrder === "background-first" ? -1 : 1;
+    return [...regions].sort((a, b) => sign * (distance(a) - distance(b)));
   } else {
     for (const token of preset.order) takeMatching(token);
   }
@@ -56,6 +61,15 @@ function orderRegions(regions, preset, opts) {
     .sort((a, b) => (b.isFigure ? 1 : 0) - (a.isFigure ? 1 : 0) || b.area - a.area)
     .forEach((r) => out.push(r));
   return out;
+}
+
+// Roll each stroke's spatial jitter once. Sorting algorithms can compare the
+// same pair more than once and in different orders across browser engines.
+function orderStrokes(strokes, rank) {
+  return strokes
+    .map((stroke) => ({ stroke, rank: rank(stroke.pts[0]) }))
+    .sort((a, b) => a.rank - b.rank)
+    .map(({ stroke }) => stroke);
 }
 
 /** A short pigment word for the captions, from the region's mean color. */
@@ -79,7 +93,7 @@ export function pigmentWord(mean) {
 export function buildPlan(analysis, opts, rng) {
   const { W, H, field, regions, clips } = analysis;
   const preset = resolvePreset(opts.preset);
-  const ordered = orderRegions(regions, preset, opts);
+  const ordered = orderRegions(regions, preset, opts, W, H);
   const tempo = opts.tempo > 0 ? opts.tempo : 1;
   const acts = opts.acts;
 
@@ -88,23 +102,17 @@ export function buildPlan(analysis, opts, rng) {
   const cellRegion = new Int16Array(EW * field.EH).fill(-1);
   regions.forEach((r, ri) => {
     for (const c of r.cells) {
-      const ex = Math.min(EW - 1, Math.round(c.x / field.DS));
-      const ey = Math.min(field.EH - 1, Math.round(c.y / field.DS));
+      const ex = Math.min(EW - 1, Math.floor(c.x / field.DS));
+      const ey = Math.min(field.EH - 1, Math.floor(c.y / field.DS));
       cellRegion[ey * EW + ex] = ri;
     }
   });
-  const regionAt = (x, y) => {
-    const ex = Math.min(EW - 1, Math.max(0, Math.round(x / field.DS)));
-    const ey = Math.min(field.EH - 1, Math.max(0, Math.round(y / field.DS)));
-    return cellRegion[ey * EW + ex];
-  };
-
   const groups = [];
   const captions = [];
   let t = 0;
 
   /* ---------- act one: graphite ---------- */
-  const sketchSecs = (acts.sketch ?? 13) / tempo;
+  const sketchSecs = acts.sketch ?? 13;
   if (sketchSecs > 0) {
     // contours wherever the edge field is loud, binned by region
     const bins = ordered.map(() => []);
@@ -120,7 +128,6 @@ export function buildPlan(analysis, opts, rng) {
       }
 
     let binOrder = bins.map((strokes, i) => ({ strokes, i }));
-    if (preset.sketchOrder === "background-first") binOrder = binOrder.slice().reverse();
     if (preset.sketchOrder === "sweep") {
       const all = bins
         .flat()
@@ -130,12 +137,7 @@ export function buildPlan(analysis, opts, rng) {
       for (const b of binOrder) {
         if (!b.strokes.length) continue;
         const c = centroid(b.strokes.map((s) => s.pts[0]));
-        b.strokes.sort(
-          (a, s) =>
-            Math.hypot(a.pts[0].x - c.x, a.pts[0].y - c.y) +
-            rng() * 90 -
-            (Math.hypot(s.pts[0].x - c.x, s.pts[0].y - c.y) + rng() * 90),
-        );
+        b.strokes = orderStrokes(b.strokes, (p) => Math.hypot(p.x - c.x, p.y - c.y) + rng() * 90);
       }
     }
 
@@ -149,37 +151,35 @@ export function buildPlan(analysis, opts, rng) {
         const n = 2 + rng.int(3);
         for (let i = 0; i < n; i++) hatches.push(makeHatch(x, y, rng));
       }
-    hatches.sort(
-      (a, b) =>
-        a.pts[0].y + a.pts[0].x * 0.3 + rng() * 120 - (b.pts[0].y + b.pts[0].x * 0.3 + rng() * 120),
-    );
+    const hatchOrder = orderStrokes(hatches, (p) => p.y + p.x * 0.3 + rng() * 120);
 
     const contourSecs = sketchSecs * 0.68;
     const totalStrokes = binOrder.reduce((s, b) => s + b.strokes.length, 0) || 1;
     for (const b of binOrder) {
       if (!b.strokes.length) continue;
-      const dur = Math.max(0.4, contourSecs * (b.strokes.length / totalStrokes));
+      const dur = contourSecs * (b.strokes.length / totalStrokes);
       groups.push({ kind: "sketch", strokes: b.strokes, t0: t, t1: t + dur });
-      t += dur * 0.94; // slight overlap: the pencil never fully stops
+      t += dur;
     }
     captions.push({ t: 0, phase: "sketch", text: "graphite: placing the drawing" });
 
-    groups.push({ kind: "sketch", strokes: hatches, t0: t, t1: t + sketchSecs * 0.32 });
+    groups.push({ kind: "sketch", strokes: hatchOrder, t0: t, t1: sketchSecs });
     captions.push({ t, phase: "sketch", text: "hatching the shadows" });
-    t += sketchSecs * 0.32;
+    t = sketchSecs;
 
     // the artist steps back
     captions.push({ t, phase: "sketch", text: "stepping back to check the drawing" });
-    t += 2.0 / tempo;
+    t += 2;
   }
 
   /* ---------- act two: watercolor ---------- */
-  const washSecs = (acts.wash ?? 30) / tempo;
+  const washSecs = acts.wash ?? 30;
   const weight = (r) => Math.sqrt(r.cells.length);
   const totalWeight = ordered.reduce((s, r) => s + weight(r), 0) || 1;
 
   for (const region of ordered) {
-    const secs = Math.max(0.7, washSecs * (weight(region) / totalWeight));
+    if (washSecs <= 0) break;
+    const secs = washSecs * (weight(region) / totalWeight);
     let clusters = kmeansXY(region.cells, clampN(region.cells.length / 2600, 1, 4), rng);
     if (opts.focus && opts.focus.length) {
       const near = (cl) => {
@@ -198,8 +198,9 @@ export function buildPlan(analysis, opts, rng) {
     const totalSize = clusters.reduce((s, c) => s + c.length, 0) || 1;
     let first = true;
     for (const cl of clusters) {
-      const t0 = t + 0.15;
-      const t1 = t + Math.max(0.5, secs * (cl.length / totalSize));
+      const duration = secs * (cl.length / totalSize);
+      const t0 = t + Math.min(0.15, duration / 4);
+      const t1 = t + duration;
       t = t1;
       const nBig = clampN(cl.length / 300, 6, 24);
       const nSmall = clampN(cl.length / 210, 8, 30);
@@ -246,7 +247,7 @@ export function buildPlan(analysis, opts, rng) {
         captions.push({
           t: t0,
           phase: "wash",
-          text: `${pigmentWord(region.mean)} for the ${region.name}`,
+          text: `${pigmentWord(region.mean)} for ${region.isFigure === null ? "" : "the "}${region.name}`,
         });
         first = false;
       }
@@ -256,13 +257,17 @@ export function buildPlan(analysis, opts, rng) {
   /* ---------- the detail pass: the finest brush returns ---------- */
   const detailRegion =
     preset.detail && ordered.find((r) => r.name === preset.detail || r.tags.has(preset.detail));
-  if (detailRegion) {
-    const xs = detailRegion.cells.map((c) => c.x);
-    const ys = detailRegion.cells.map((c) => c.y);
-    const x0 = Math.min(...xs),
-      x1 = Math.max(...xs),
-      y0 = Math.min(...ys),
-      y1 = Math.max(...ys);
+  if (detailRegion && washSecs > 0) {
+    let x0 = W,
+      x1 = 0,
+      y0 = H,
+      y1 = 0;
+    for (const cell of detailRegion.cells) {
+      x0 = Math.min(x0, cell.x);
+      x1 = Math.max(x1, cell.x);
+      y0 = Math.min(y0, cell.y);
+      y1 = Math.max(y1, cell.y);
+    }
     const cx = (x0 + x1) / 2,
       bw = x1 - x0,
       bh = y1 - y0;
@@ -278,7 +283,7 @@ export function buildPlan(analysis, opts, rng) {
     ];
     for (const sp of spots) {
       const t0 = t + 0.15,
-        t1 = t + 1.7 / tempo;
+        t1 = t + 1.7;
       t = t1;
       let stamps = [];
       for (let i = 0; i < 42; i++)
@@ -306,9 +311,15 @@ export function buildPlan(analysis, opts, rng) {
   }
 
   /* ---------- drying ---------- */
-  const drySecs = (acts.dry ?? 2.4) / tempo;
+  const drySecs = acts.dry ?? 2.4;
   const dry = [t + 0.4, t + 0.4 + drySecs];
   captions.push({ t: dry[0], phase: "done", text: "signed and drying" });
+  captions.push({ t: dry[1], phase: "done", text: "Painting complete" });
 
-  return { groups, captions, dry, total: dry[1] };
+  for (const group of groups) {
+    group.t0 /= tempo;
+    group.t1 /= tempo;
+  }
+  for (const caption of captions) caption.t /= tempo;
+  return { groups, captions, dry: dry.map((time) => time / tempo), total: dry[1] / tempo };
 }

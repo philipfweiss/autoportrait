@@ -6,15 +6,17 @@
 import { boxBlur } from "./luminance.js";
 
 export function buildEdgeField(gray, W, H, DS) {
-  const EW = Math.floor(W / DS);
-  const EH = Math.floor(H / DS);
+  const EW = Math.ceil(W / DS);
+  const EH = Math.ceil(H / DS);
   const small = new Float32Array(EW * EH);
   for (let y = 0; y < EH; y++)
     for (let x = 0; x < EW; x++) {
       let s = 0;
-      for (let dy = 0; dy < DS; dy++)
-        for (let dx = 0; dx < DS; dx++) s += gray[(y * DS + dy) * W + (x * DS + dx)];
-      small[y * EW + x] = s / (DS * DS);
+      const w = Math.min(DS, W - x * DS);
+      const h = Math.min(DS, H - y * DS);
+      for (let dy = 0; dy < h; dy++)
+        for (let dx = 0; dx < w; dx++) s += gray[(y * DS + dy) * W + (x * DS + dx)];
+      small[y * EW + x] = s / (w * h);
     }
   const sm = boxBlur(small, EW, EH, 1);
   const mag = new Float32Array(EW * EH);
