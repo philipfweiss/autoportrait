@@ -23,8 +23,23 @@ await withPage(
     assert.equal(await action(), "Resume painting");
     assert.match(await $("time").textContent(), /^0.0s/);
     assert.match(await $("caption").textContent(), /graphite/);
+    // WebKit loses native thumb drags if the input takes pointer capture.
+    const track = await $("scrub").boundingBox();
+    const move = (fraction) =>
+      page.mouse.move(track.x + track.width * fraction, track.y + track.height / 2, { steps: 4 });
+    await move(0.76);
+    await page.mouse.down();
+    await move(0.24);
+    await page.mouse.up();
+    const pausedAt = Number(await $("scrub").inputValue());
+    assert.ok(Math.abs(pausedAt - 240) < 30, "the playhead follows the drag to its release point");
+    assert.equal(await action(), "Resume painting");
+    await $("tempo").press("ArrowRight");
+    await ready();
+    assert.equal(await action(), "Resume painting");
+    assert.equal(Number(await $("scrub").inputValue()), pausedAt, "edits keep the paused position");
     await $("pause").click();
-    await page.waitForFunction(() => Number(document.querySelector("#scrub").value) > 0);
+    await page.waitForFunction((t) => Number(document.querySelector("#scrub").value) > t, pausedAt);
 
     // Seeking with the keyboard while running should leave the clock running.
     await $("scrub").focus();
@@ -65,6 +80,7 @@ await withPage(
     assert.equal(await sample("philip").getAttribute("aria-pressed"), "true");
     assert.equal(await action(), "Replay painting");
 
+    await page.setViewportSize({ width: 390, height: 844 });
     await $("focusMode").check();
     await $("canvas").press("ArrowRight");
     await $("canvas").press("Enter");
@@ -76,9 +92,13 @@ await withPage(
     await $("uploadStatus").waitFor({ state: "hidden" });
     await ready();
     assert.equal(await page.locator(".pin").count(), 1, "adding a mask preserves focus points");
+    assert.equal(await action(), "Replay painting", "pin edits keep the finished picture visible");
     await page.locator(".pin").press("Space");
     await ready();
     assert.equal(await page.locator(".pin").count(), 0);
+    assert.ok(await $("canvas").evaluate((el) => el === document.activeElement));
+    const canvas = await $("canvas").boundingBox();
+    assert.ok(canvas.y + canvas.height > 0 && canvas.y < 844, "the painting stays in view");
     await page.locator('[data-paper="#f2e4e0"]').press("Space");
     await ready();
     assert.equal(await page.locator('[data-paper="#f2e4e0"]').getAttribute("aria-pressed"), "true");
@@ -100,6 +120,13 @@ await withPage(
       }
     }
     assert.deepEqual(errors, []);
+
+    // Simulate a missing built-in mask after checking for unexpected network errors.
+    await page.route("**/philip-mask.png", (route) => route.abort());
+    await sample("philip").click();
+    await ready();
+    assert.match(await $("portraitist").textContent(), /center first/);
+    assert.equal(await action(), "Replay painting");
     console.log("Playground transport, uploads, keyboard, settings and responsive layouts ok");
   },
   { port: 4413 },

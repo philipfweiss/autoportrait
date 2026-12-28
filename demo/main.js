@@ -28,7 +28,8 @@ const state = {
   schedule: [],
   paper: "#fbf6ea",
   chipFor: new Map(),
-  scrubbing: false,
+  scrubPointer: null,
+  position: 0,
   paused: false,
 };
 
@@ -47,7 +48,8 @@ function currentOptions() {
     respectReducedMotion: true,
     onCaption: (text) => ($("caption").textContent = text),
     onProgress: (t, total) => {
-      if (!state.scrubbing) $("scrub").value = total ? Math.round((t / total) * 1000) : 0;
+      state.position = total ? t / total : 0;
+      if (state.scrubPointer === null) $("scrub").value = Math.round(state.position * 1000);
       $("time").textContent = `${t.toFixed(1)}s / ${total.toFixed(1)}s`;
       highlightActive(t);
     },
@@ -60,7 +62,7 @@ function currentOptions() {
       syncControls();
     },
     onFinish: () => {
-      if (!state.scrubbing) state.paused = true;
+      if (state.scrubPointer === null) state.paused = true;
       syncControls();
     },
   };
@@ -127,8 +129,11 @@ function renderPins() {
       e.stopPropagation();
       state.focus.splice(i, 1);
       renderPins();
-      (pins.children[Math.min(i, pins.children.length - 1)] || $("focusMode")).focus();
-      start();
+      const fallback = $("focusMode").checked ? canvas : $("focusMode");
+      (pins.children[Math.min(i, pins.children.length - 1)] || fallback).focus({
+        preventScroll: true,
+      });
+      replan();
     });
     pins.appendChild(pin);
   });
@@ -138,7 +143,7 @@ let cursor = { x: 0.5, y: 0.5 };
 function addPoint(x, y) {
   state.focus.push({ x, y });
   renderPins();
-  start();
+  replan();
 }
 
 $("focusMode").addEventListener("change", () => {
@@ -181,7 +186,7 @@ $("clearFocus").addEventListener("click", (e) => {
   e.preventDefault();
   state.focus = [];
   renderPins();
-  start();
+  replan();
 });
 
 /* ---------- run ---------- */
@@ -198,7 +203,13 @@ function syncControls() {
   updateExportControls(ready);
 }
 
-function start() {
+// Keep the playhead and pause state while editing the same picture. In
+// particular, a finished canvas is a useful surface for placing more pins.
+function replan() {
+  start(true);
+}
+
+function start(keepPosition = false) {
   state.painting?.dispose();
   $("portraitist").textContent = state.mask
     ? "portraitist (subject first)"
@@ -209,24 +220,39 @@ function start() {
   state.painting = null;
   state.total = 0;
   state.schedule = [];
-  state.scrubbing = false;
-  state.paused = false;
-  renderLegend([]);
-  $("acts").style.background = "";
-  $("scrub").value = 0;
-  $("time").textContent = "";
-  $("caption").textContent = "Preparing painting…";
-  canvas.getContext("2d").clearRect(0, 0, canvas.width, canvas.height);
+  state.scrubPointer = null;
+  if (!keepPosition) {
+    state.paused = false;
+    state.position = 0;
+    renderLegend([]);
+    $("acts").style.background = "";
+    $("scrub").value = 0;
+    $("time").textContent = "";
+    $("caption").textContent = "Preparing painting…";
+    canvas.getContext("2d").clearRect(0, 0, canvas.width, canvas.height);
+  }
   syncControls();
-  const painting = paint(canvas, currentOptions());
+  const painting = paint(canvas, { ...currentOptions(), autostart: !keepPosition });
   state.painting = painting;
-  painting.ready.catch(() => {
-    if (state.painting !== painting) return;
-    state.total = 0;
-    state.painting = null;
-    $("caption").textContent = "Couldn’t prepare this painting. Choose another picture.";
-    syncControls();
-  });
+  painting.ready
+    .then(() => {
+      if (state.painting !== painting) return;
+      if (keepPosition) seek(state.position * painting.total);
+      else if (document.hidden) painting.pause();
+    })
+    .catch(() => {
+      if (state.painting !== painting) return;
+      // The demo can still paint without its optional figure mask.
+      if (state.mask === SAMPLES.philip.mask) {
+        state.mask = null;
+        start(keepPosition);
+        return;
+      }
+      state.total = 0;
+      state.painting = null;
+      $("caption").textContent = "Couldn’t prepare this painting. Choose another picture.";
+      syncControls();
+    });
 }
 
 for (const [id, out, fmt] of [
@@ -238,20 +264,20 @@ for (const [id, out, fmt] of [
   ["wash", "washOut", (v) => `${v}s`],
 ]) {
   $(id).addEventListener("input", () => ($(out).textContent = fmt($(id).value)));
-  $(id).addEventListener("change", start);
+  $(id).addEventListener("change", replan);
 }
-$("preset").addEventListener("change", start);
+$("preset").addEventListener("change", replan);
 $("seed").addEventListener("change", () => {
   const input = $("seed");
   input.value = String(Math.min(0xffffffff, Math.max(0, Math.trunc(input.valueAsNumber) || 0)));
-  start();
+  replan();
 });
 for (const btn of document.querySelectorAll("#papers button")) {
   btn.style.background = btn.dataset.paper;
   btn.addEventListener("click", () => {
     state.paper = btn.dataset.paper;
     markPaper();
-    start();
+    replan();
   });
 }
 function markPaper() {
@@ -275,7 +301,7 @@ $("finish").addEventListener("click", () => state.painting?.finish());
 
 function rollSeed() {
   $("seed").value = (Math.random() * 0xffffffff) >>> 0;
-  start();
+  replan();
 }
 
 /* ---------- picture sources ---------- */
@@ -338,7 +364,7 @@ async function takeFile(input, key) {
     }
     state[key] = url;
     url = null;
-    start();
+    start(key === "mask");
   } catch {
     if (request === selection) uploadMessage(`Couldn’t read ${file.name}. Choose another image.`);
   } finally {
@@ -357,35 +383,49 @@ function togglePause() {
   if (state.painting.finished) return replay();
   state.paused = !state.paused;
   if (state.paused) state.painting.pause();
-  else state.painting.resume();
+  else resumeIfPlaying();
   syncControls();
 }
+
+function resumeIfPlaying() {
+  if (state.total && !state.paused && state.scrubPointer === null && !document.hidden)
+    state.painting.resume();
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) state.painting?.pause();
+  else resumeIfPlaying();
+});
 
 $("pause").addEventListener("click", togglePause);
 
 const scrub = $("scrub");
 scrub.addEventListener("pointerdown", (e) => {
-  if (!state.total || !e.isPrimary) return;
-  state.scrubbing = true;
-  scrub.setPointerCapture(e.pointerId);
+  if (!state.total || !e.isPrimary || e.button !== 0) return;
+  // WebKit needs the range thumb's native capture to track the drag.
+  state.scrubPointer = e.pointerId;
   state.painting.pause();
 });
 
 function seek(time) {
   if (!state.total) return;
   state.painting.seek(time);
-  if (!state.paused && !state.scrubbing && !state.painting.finished) state.painting.resume();
+  resumeIfPlaying();
   syncControls();
 }
 
 scrub.addEventListener("input", () => seek((Number(scrub.value) / 1000) * state.total));
-scrub.addEventListener("lostpointercapture", () => {
-  if (!state.scrubbing) return;
-  state.scrubbing = false;
+function endScrub(e) {
+  if (state.scrubPointer === null || (e.type !== "blur" && e.pointerId !== state.scrubPointer))
+    return;
+  state.scrubPointer = null;
   if (state.painting?.finished) state.paused = true;
-  if (state.total && !state.paused) state.painting.resume();
+  resumeIfPlaying();
   syncControls();
-});
+}
+window.addEventListener("pointerup", endScrub);
+window.addEventListener("pointercancel", endScrub);
+window.addEventListener("blur", endScrub);
 
 /* ---------- keyboard ---------- */
 
